@@ -1,0 +1,17 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "resource.h"
+
+1 RT_MANIFEST "app.manifest"
+
+IDD_MAIN DIALOGEX 0, 0, 330, 126
+STYLE DS_SHELLFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CAPTION "Быстрый поиск · Музыка"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT         "&Название трека или исполнитель", -1, 14, 15, 302, 12
+    EDITTEXT      IDC_QUERY, 14, 30, 222, 19, ES_AUTOHSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON "&Включить", IDC_PLAY, 244, 30, 72, 19, WS_TABSTOP
+    LTEXT         "", IDC_STATUS, 14, 61, 302, 30
+    PUSHBUTTON    "Путь к Яндекс Музыке…", IDC_PATH, 14, 99, 113, 16, WS_TABSTOP
+END
