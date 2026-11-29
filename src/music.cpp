@@ -14,7 +14,7 @@ using namespace std::chrono_literals;
 
 constexpr wchar_t kWindowMissing[] = L"Окно Яндекс Музыки не открылось.";
 constexpr wchar_t kSearchMissing[] = L"Поиск в Яндекс Музыке недоступен. Проверьте, что вы вошли в аккаунт.";
-constexpr wchar_t kInputFailed[] = L"Не удалось ввести запрос. Оставьте окно Яндекс Музыки активным и повторите попытку.";
+constexpr wchar_t kInputFailed[] = L"Не удалось изменить строку поиска в Яндекс Музыке. Откройте её окно и повторите попытку.";
 
 void Progress(HWND dialog, const wchar_t* text) {
     PostMessageW(dialog, kProgress, 0, reinterpret_cast<LPARAM>(text));
@@ -66,11 +66,14 @@ HWND MusicWindow(const std::wstring& path) {
     return search.window;
 }
 
-void Activate(HWND window) {
+void Activate(HWND dialog, HWND window) {
+    const bool requestedFocus = GetForegroundWindow() == dialog;
     if (IsIconic(window)) {
-        ShowWindowAsync(window, SW_RESTORE);
+        ShowWindowAsync(window, requestedFocus ? SW_RESTORE : SW_SHOWNOACTIVATE);
     }
-    SetForegroundWindow(window);
+    if (requestedFocus) {
+        SetForegroundWindow(window);
+    }
 }
 
 template<typename Interface>
@@ -125,8 +128,9 @@ bool Contains(std::wstring_view value, std::wstring_view part) {
 
 bool SearchFieldName(std::wstring_view label) {
     return label == L"поиск" || label == L"search" || label == L"поиск по музыке"
-        || Contains(label, L"трек,") || Contains(label, L"трек альбом")
-        || Contains(label, L"track,") || Contains(label, L"track, album");
+        || label == L"поиск по яндекс музыке"
+        || (Contains(label, L"трек") && Contains(label, L"исполнител"))
+        || (Contains(label, L"track") && Contains(label, L"artist"));
 }
 
 bool PlayLabel(std::wstring_view label) {
@@ -173,7 +177,8 @@ void AppendTree(Tree& tree, ComPtr<IUIAutomationElement> element, int parent, in
     node.name = Lower(StringProperty(element.Get(), UIA_NamePropertyId));
     node.role = StringProperty(element.Get(), UIA_AriaRolePropertyId);
     node.css = Lower(StringProperty(element.Get(), UIA_ClassNamePropertyId));
-    if (node.type == UIA_EditControlTypeId || node.type == UIA_HyperlinkControlTypeId) {
+    if (node.type == UIA_EditControlTypeId || node.type == UIA_HyperlinkControlTypeId
+        || node.role == L"searchbox") {
         node.value = StringProperty(element.Get(), UIA_ValueValuePropertyId);
         node.legacyValue = StringProperty(element.Get(), UIA_LegacyIAccessibleValuePropertyId);
     }
@@ -202,32 +207,44 @@ Tree Snapshot(IUIAutomationElement* window, IUIAutomationCacheRequest* cache) {
     return tree;
 }
 
-int SearchBox(const Tree& tree, bool allowFocusedFallback, IUIAutomation* automation) {
+bool IsEdit(const Node& node) {
+    return node.enabled && (node.type == UIA_EditControlTypeId || node.role == L"searchbox");
+}
+
+bool IsClearSearch(const Node& node) {
+    return node.type == UIA_ButtonControlTypeId && node.enabled
+        && (node.name == L"очистить поиск" || node.name == L"clear search");
+}
+
+int SearchBox(const Tree& tree, IUIAutomation* automation, IUIAutomationElement* previousField,
+              bool openedSearch) {
     for (int index = 0; index < static_cast<int>(tree.size()); ++index) {
         const auto& node = tree[index];
-        if (node.visible && node.enabled && node.type == UIA_EditControlTypeId
+        if (IsEdit(node)
             && (node.role == L"searchbox" || SearchFieldName(node.name)
                 || Contains(node.css, L"searchinput") || Contains(node.css, L"searchform"))) {
             return index;
         }
     }
-    if (!allowFocusedFallback) {
-        return -1;
-    }
 
-    ComPtr<IUIAutomationElement> focused;
-    if (FAILED(automation->GetFocusedElement(&focused)) || !focused) {
-        return -1;
-    }
+    int onlyEdit = -1;
+    bool multipleEdits = false;
+    bool clearSearch = false;
     for (int index = 0; index < static_cast<int>(tree.size()); ++index) {
         const auto& node = tree[index];
+        clearSearch = clearSearch || IsClearSearch(node);
+        if (!IsEdit(node)) {
+            continue;
+        }
         BOOL same = FALSE;
-        if (node.visible && node.enabled && node.type == UIA_EditControlTypeId
-            && SUCCEEDED(automation->CompareElements(node.element.Get(), focused.Get(), &same)) && same) {
+        if (previousField
+            && SUCCEEDED(automation->CompareElements(node.element.Get(), previousField, &same)) && same) {
             return index;
         }
+        multipleEdits = onlyEdit >= 0;
+        onlyEdit = index;
     }
-    return -1;
+    return (openedSearch || clearSearch) && !multipleEdits ? onlyEdit : -1;
 }
 
 IUIAutomationElement* SearchLink(const Tree& tree) {
@@ -262,14 +279,16 @@ bool IsTracksTab(const Node& node) {
 }
 
 bool IsResultTab(const Node& node) {
-    return IsTracksTab(node) || (node.visible && node.type == UIA_TabItemControlTypeId
-                                 && (node.name == L"топ" || node.name == L"top"));
+    return IsTracksTab(node) || (node.visible && (node.type == UIA_TabItemControlTypeId
+                                || node.type == UIA_RadioButtonControlTypeId)
+        && (node.name == L"топ" || node.name == L"top" || node.name == L"все" || node.name == L"all"));
 }
 
 bool NoResults(const Node& node) {
-    return node.visible && (node.name == L"ничего не найдено" || node.name == L"нет результатов"
+    return node.visible && (node.name.starts_with(L"ничего не найдено") || node.name == L"нет результатов"
         || node.name == L"nothing found" || node.name == L"no results found"
-        || node.name.starts_with(L"по вашему запросу ничего не найдено"));
+        || node.name.starts_with(L"по вашему запросу ничего не найдено")
+        || node.name.starts_with(L"по вашему запросу ничего не нашлось"));
 }
 
 bool IsTrack(const Node& node) {
@@ -333,6 +352,23 @@ int TrackButton(const Tree& tree, int region, int tabsEnd) {
     return -1;
 }
 
+bool SetSearchText(IUIAutomationElement* field, const wchar_t* text) {
+    if (auto value = Pattern<IUIAutomationValuePattern>(field, UIA_ValuePatternId)) {
+        if (BSTR buffer = SysAllocString(text)) {
+            const HRESULT result = value->SetValue(buffer);
+            SysFreeString(buffer);
+            if (SUCCEEDED(result)) {
+                return true;
+            }
+        }
+    }
+    if (auto legacy = Pattern<IUIAutomationLegacyIAccessiblePattern>(
+            field, UIA_LegacyIAccessiblePatternId)) {
+        return SUCCEEDED(legacy->SetValue(text));
+    }
+    return false;
+}
+
 bool EnterText(HWND window, IUIAutomation* automation, IUIAutomationElement* field, std::wstring_view text) {
     if (GetForegroundWindow() != window || FAILED(field->SetFocus())) {
         return false;
@@ -384,6 +420,30 @@ bool EnterText(HWND window, IUIAutomation* automation, IUIAutomationElement* fie
 
 std::wstring_view FieldValue(const Node& field) {
     return field.value.empty() ? field.legacyValue : field.value;
+}
+
+struct SearchResults {
+    int start = -1;
+    int tracksTab = -1;
+    bool empty = false;
+};
+
+SearchResults InspectResults(const Tree& tree, int field, int region) {
+    SearchResults results;
+    for (int index = field + 1; index < tree[region].end; ++index) {
+        const auto& node = tree[index];
+        if (IsResultTab(node)) {
+            results.start = node.end;
+            if (results.tracksTab < 0 && IsTracksTab(node)) {
+                results.tracksTab = index;
+            }
+        } else if (results.start < 0 && (node.name == L"лучшие результаты"
+                   || node.name == L"best results" || node.name == L"top results")) {
+            results.start = index + 1;
+        }
+        results.empty = results.empty || NoResults(node);
+    }
+    return results;
 }
 
 ComPtr<IUIAutomationCacheRequest> CreateCache(IUIAutomation* automation) {
@@ -453,7 +513,7 @@ const wchar_t* PlayMusic(HWND dialog, const std::wstring& path, std::wstring_vie
             return kWindowMissing;
         }
     }
-    Activate(window);
+    Activate(dialog, window);
     Progress(dialog, L"Открываю поиск в Яндекс Музыке…");
 
     ComPtr<IUIAutomation> automation;
@@ -463,13 +523,17 @@ const wchar_t* PlayMusic(HWND dialog, const std::wstring& path, std::wstring_vie
     }
     auto cache = CreateCache(automation.Get());
     ComPtr<IUIAutomationElement> root;
-    if (!cache || FAILED(automation->ElementFromHandle(window, &root))) {
+    if (!cache || FAILED(automation->ElementFromHandle(window, &root)) || !root) {
         return L"Не удалось прочитать окно Яндекс Музыки.";
     }
 
-    bool openedSearch = false;
-    bool clearing = false;
-    bool sent = false;
+    enum class Phase { Locate, Clear, Submit, Results };
+    Phase phase = Phase::Locate;
+    ComPtr<IUIAutomationElement> knownField;
+    auto navigationRetry = Clock::time_point{};
+    auto inputRetry = Clock::time_point{};
+    const std::wstring requested(query);
+    bool usedKeyboard = false;
     bool openedTracks = false;
     Clock::time_point filtersReady{};
     auto deadline = Clock::now() + 12s;
@@ -479,71 +543,88 @@ const wchar_t* PlayMusic(HWND dialog, const std::wstring& path, std::wstring_vie
         }
 
         Tree tree = Snapshot(root.Get(), cache.Get());
-        const int field = SearchBox(tree, openedSearch, automation.Get());
+        const int field = SearchBox(tree, automation.Get(), knownField.Get(),
+                                    navigationRetry != Clock::time_point{});
         if (field < 0) {
-            if (!openedSearch && GetForegroundWindow() == window) {
+            if (phase == Phase::Locate && Clock::now() >= navigationRetry) {
                 if (auto* link = SearchLink(tree)) {
-                    openedSearch = Invoke(link);
+                    if (Invoke(link)) {
+                        navigationRetry = Clock::now() + 2s;
+                    }
                 }
             }
             Sleep(100);
             continue;
         }
 
+        knownField = tree[field].element;
+        const auto value = FieldValue(tree[field]);
         const int region = SearchRegion(tree, field);
-        int tabsEnd = 0;
-        int tracksTab = -1;
-        bool noResults = false;
-        for (int index = field + 1; index < tree[region].end; ++index) {
-            const auto& node = tree[index];
-            if (IsResultTab(node)) {
-                tabsEnd = node.end;
+        const auto results = InspectResults(tree, field, region);
+        const int button = results.start >= 0 ? TrackButton(tree, region, results.start) : -1;
+        const auto write = [&](const wchar_t* text) {
+            usedKeyboard = !SetSearchText(knownField.Get(), text);
+            inputRetry = Clock::now() + 650ms;
+            return !usedKeyboard || EnterText(window, automation.Get(), knownField.Get(), text);
+        };
+
+        if (phase == Phase::Locate) {
+            if (value == query) {
+                phase = Phase::Results;
+            } else {
+                phase = Phase::Clear;
+                if (!value.empty() && !write(L"")) {
+                    return kInputFailed;
+                }
             }
-            if (tracksTab < 0 && IsTracksTab(node)) {
-                tracksTab = index;
-            }
-            noResults = noResults || NoResults(node);
         }
 
-        const auto value = FieldValue(tree[field]);
-        auto* edit = tree[field].element.Get();
-        // Wait for the old filters and results to disappear before entering a new query.
-        if (!sent && (!value.empty() || tabsEnd) && !clearing) {
-            if (!EnterText(window, automation.Get(), edit, {})) {
+        // Result filters may remain mounted after the old list has been removed.
+        if (phase == Phase::Clear && value.empty() && button < 0 && !results.empty) {
+            if (!write(requested.c_str())) {
                 return kInputFailed;
             }
-            clearing = true;
-        } else if (!sent && value.empty() && !tabsEnd && !noResults) {
-            if (!EnterText(window, automation.Get(), edit, query)) {
-                return kInputFailed;
-            }
-            sent = true;
+            phase = Phase::Submit;
             deadline = Clock::now() + 12s;
             Progress(dialog, L"Ищу трек…");
-        } else if (sent && value == query && GetForegroundWindow() == window) {
-            if (tabsEnd) {
-                if (filtersReady == Clock::time_point{}) {
-                    filtersReady = Clock::now();
-                }
-                if (const int button = TrackButton(tree, region, tabsEnd); button >= 0) {
-                    return StartTrack(tree, button);
+        } else if (phase == Phase::Submit && value == query) {
+            phase = Phase::Results;
+        } else if ((phase == Phase::Clear && !value.empty()) || phase == Phase::Submit) {
+            if (!usedKeyboard && Clock::now() >= inputRetry && GetForegroundWindow() == window) {
+                usedKeyboard = true;
+                if (!EnterText(window, automation.Get(), knownField.Get(),
+                               phase == Phase::Clear ? std::wstring_view{} : query)) {
+                    return kInputFailed;
                 }
             }
-            if (noResults) {
+        }
+
+        if (phase == Phase::Results) {
+            if (value != query) {
+                return L"Запрос в Яндекс Музыке изменился. Отправьте его снова.";
+            }
+            if (button >= 0) {
+                return StartTrack(tree, button);
+            }
+            if (results.empty) {
                 return L"По этому запросу Яндекс Музыка не нашла треков.";
             }
-            // The Top tab can already contain a track while the results are arriving.
-            if (tracksTab >= 0 && !openedTracks && Clock::now() - filtersReady >= 500ms) {
-                openedTracks = SelectTab(tree[tracksTab].element.Get());
+            if (results.tracksTab >= 0 && !openedTracks) {
+                if (filtersReady == Clock::time_point{}) {
+                    filtersReady = Clock::now();
+                } else if (Clock::now() - filtersReady >= 500ms) {
+                    openedTracks = SelectTab(tree[results.tracksTab].element.Get());
+                }
             }
         }
 
         Sleep(110);
     }
-    if (!sent) {
-        return kSearchMissing;
+    switch (phase) {
+        case Phase::Locate: return kSearchMissing;
+        case Phase::Clear: return L"Яндекс Музыка не очистила предыдущую выдачу. Повторите запрос.";
+        case Phase::Submit: return kInputFailed;
+        case Phase::Results: return L"Не удалось найти кнопку нужного трека. Проверьте результаты в Яндекс Музыке.";
     }
-    return GetForegroundWindow() == window
-        ? L"Не удалось найти кнопку нужного трека. Проверьте результаты в Яндекс Музыке."
-        : kInputFailed;
+    return kSearchMissing;
 }
