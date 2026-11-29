@@ -16,10 +16,10 @@
 
 После загрузки проекта в репозиторий workflow **Build Windows** запустится при push или pull request. Запустить его вручную можно через **Actions → Build Windows → Run workflow**. В завершившемся запуске откройте **Artifacts → MusicQuickPlay-win-x64**, распакуйте архив и запустите EXE.
 
-Для локальной сборки на Windows нужны Visual Studio 2022 с компонентами C++ и Windows SDK, а также CMake 3.24 или новее.
+Для локальной сборки на Windows установите Visual Studio с компонентами C++ и Windows SDK. Для Visual Studio 2022 нужен CMake 3.24 или новее, для Visual Studio 2026 — CMake 4.2 или новее. CMake выберет установленную версию Visual Studio.
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake -S . -B build -A x64
 cmake --build build --config Release --parallel
 ```
 
